@@ -10,7 +10,7 @@ interface PublicPagesProps {
 }
 
 const MYSQL_REFERENCE_DDL = `-- FraudShield AI — Reference MySQL 8 Schema (Target Enterprise Deployment)
--- Note: Inside AI Studio preview, Node.js executes relational tables via node:sqlite.
+-- Note: Live AI Studio backend connects to Supabase PostgreSQL (dedicated schema: fraudshield).
 CREATE DATABASE IF NOT EXISTS fraudshield CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE fraudshield;
 
@@ -484,7 +484,7 @@ export function PublicPages({ page, user, onNavigate }: PublicPagesProps) {
                 <tr>
                   <td className="px-6 py-4 font-medium text-slate-900 dark:text-slate-100">Relational Database</td>
                   <td className="px-6 py-4 text-slate-600 dark:text-slate-400">MySQL 8 Server</td>
-                  <td className="px-6 py-4 text-slate-700 dark:text-slate-300">{capabilities?.database || 'SQLite via Node 22 node:sqlite DatabaseSync (mysqld absent)'}</td>
+                  <td className="px-6 py-4 text-slate-700 dark:text-slate-300">{capabilities?.database || 'Supabase PostgreSQL (dedicated schema: fraudshield; MySQL 8 daemon absent)'}</td>
                 </tr>
                 <tr>
                   <td className="px-6 py-4 font-medium text-slate-900 dark:text-slate-100">Scoring / AI</td>
@@ -511,8 +511,8 @@ export function PublicPages({ page, user, onNavigate }: PublicPagesProps) {
         <h1 className="mt-3 text-3xl font-bold text-slate-900 dark:text-white">Data Handling, Evidence Custody &amp; Privacy</h1>
         <div className="mt-8 space-y-6 rounded-lg border border-slate-200 bg-white p-8 text-sm leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">1. Local Relational Persistence</h2>
-            <p className="mt-1">Account profiles, transactions, alerts, evidence metadata, and audit logs are stored in the backend SQLite database (`data/fraudshield.db`). Passwords are salted and hashed with Node `scrypt`.</p>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">1. Relational Persistence</h2>
+            <p className="mt-1">Account profiles, transactions, alerts, evidence metadata, and audit logs are stored in a dedicated PostgreSQL schema (`fraudshield`). Passwords are salted and hashed with Node `scrypt`.</p>
           </div>
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">2. In-Memory Session Tokens</h2>

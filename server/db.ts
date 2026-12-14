@@ -1,279 +1,296 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+// Parse PostgreSQL TIMESTAMPTZ / TIMESTAMP values into ISO-8601 strings to preserve JSON & CSV compatibility.
+pg.types.setTypeParser(1184, (val: string) => {
+  const normalized = val.includes('T') ? val : val.replace(' ', 'T');
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? val : parsed.toISOString();
+});
+pg.types.setTypeParser(1114, (val: string) => {
+  const normalized = val.includes('T') ? val : `${val.replace(' ', 'T')}Z`;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? val : parsed.toISOString();
+});
+
+export interface QueryExecutor {
+  query: <T extends pg.QueryResultRow = pg.QueryResultRow>(
+    text: string,
+    params?: unknown[]
+  ) => Promise<pg.QueryResult<T>>;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'fraudshield.db');
-export const db = new DatabaseSync(DB_PATH);
+export class DbConfigError extends Error {
+  readonly statusCode = 503;
+  readonly code = 'DB_NOT_CONFIGURED';
 
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA journal_mode = WAL;');
+  constructor(
+    message = 'Supabase PostgreSQL is not configured. Add SUPABASE_DB_URL in AI Studio Settings > Secrets.'
+  ) {
+    super(message);
+    this.name = 'DbConfigError';
+  }
+}
 
-export function initDatabase(): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('USER','INVESTIGATOR','ADMIN','SUPER_ADMIN')),
-      department TEXT NOT NULL DEFAULT 'Personal Banking',
-      password_hash TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','SUSPENDED')),
-      mfa_enabled INTEGER NOT NULL DEFAULT 0,
-      mfa_backup_code TEXT,
-      created_at TEXT NOT NULL,
-      last_login_at TEXT
-    );
+export class DbConnectionError extends Error {
+  readonly statusCode = 503;
+  readonly code = 'DB_UNAVAILABLE';
 
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      token_hash TEXT NOT NULL UNIQUE,
-      user_id TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      user_agent TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      revoked INTEGER NOT NULL DEFAULT 0,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+  constructor(message = 'Unable to connect to Supabase PostgreSQL. Verify SUPABASE_DB_URL and network access.') {
+    super(message);
+    this.name = 'DbConnectionError';
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS password_resets (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      token TEXT NOT NULL UNIQUE,
-      expires_at TEXT NOT NULL,
-      used INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+const CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ECONNRESET',
+  '28P01', // invalid_password
+  '28000', // invalid_authorization_specification
+  '3D000', // invalid_catalog_name
+  '57P01', // admin_shutdown
+  '57P03', // cannot_connect_now
+  '08001',
+  '08006'
+]);
 
-    CREATE TABLE IF NOT EXISTS system_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      updated_by TEXT NOT NULL
-    );
+export function sanitizeDbErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Database error');
+  // Never echo connection strings or credentials if present in any error text
+  return raw
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]')
+    .replace(/password=[^\s&;]+/gi, 'password=[REDACTED]');
+}
 
-    CREATE TABLE IF NOT EXISTS transactions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      reference_code TEXT NOT NULL UNIQUE,
-      merchant TEXT NOT NULL,
-      counterparty TEXT NOT NULL,
-      amount REAL NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      tx_type TEXT NOT NULL,
-      channel TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      device_id TEXT,
-      location_city TEXT NOT NULL,
-      location_country TEXT NOT NULL,
-      lat REAL NOT NULL DEFAULT 0,
-      lng REAL NOT NULL DEFAULT 0,
-      risk_score INTEGER NOT NULL DEFAULT 0,
-      risk_level TEXT NOT NULL DEFAULT 'LOW',
-      fraud_category TEXT NOT NULL DEFAULT 'None Detected',
-      factors_json TEXT NOT NULL DEFAULT '[]',
-      explanation TEXT NOT NULL DEFAULT '',
-      recommended_action TEXT NOT NULL DEFAULT 'Monitor',
-      analysis_engine TEXT NOT NULL DEFAULT 'Deterministic Rule Engine',
-      status TEXT NOT NULL DEFAULT 'CLEARED' CHECK(status IN ('CLEARED','FLAGGED','UNDER_REVIEW','BLOCKED','ARCHIVED')),
-      notes TEXT NOT NULL DEFAULT '',
-      occurred_at TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export function isDbConnectivityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: string }).code;
+  if (code && CONNECTION_ERROR_CODES.has(code)) return true;
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('timeout expired') ||
+    msg.includes('connect etimedout') ||
+    msg.includes('getaddrinfo enotfound') ||
+    msg.includes('password authentication failed') ||
+    msg.includes('no pg_hba.conf entry') ||
+    msg.includes('self-signed certificate')
+  );
+}
 
-    CREATE TABLE IF NOT EXISTS alerts (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      transaction_id TEXT,
-      title TEXT NOT NULL,
-      severity TEXT NOT NULL CHECK(severity IN ('LOW','MEDIUM','HIGH','CRITICAL')),
-      category TEXT NOT NULL,
-      description TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','ACKNOWLEDGED','ESCALATED','RESOLVED','DISMISSED')),
-      assigned_to TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export function getSupabaseDbUrl(): string | null {
+  const raw = process.env.SUPABASE_DB_URL?.trim();
+  if (!raw) return null;
+  if (
+    raw === 'MY_SUPABASE_DB_URL' ||
+    raw.includes('[YOUR-PASSWORD]') ||
+    raw.includes('[PROJECT_REF]')
+  ) {
+    return null;
+  }
+  if (!raw.startsWith('postgres://') && !raw.startsWith('postgresql://')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.hostname) return null;
+  } catch {
+    return null;
+  }
+  return raw;
+}
 
-    CREATE TABLE IF NOT EXISTS scan_history (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      scan_type TEXT NOT NULL CHECK(scan_type IN ('TRANSACTION','URL','SMS','EMAIL')),
-      target_summary TEXT NOT NULL,
-      payload_json TEXT NOT NULL,
-      risk_score INTEGER NOT NULL,
-      risk_level TEXT NOT NULL,
-      category TEXT NOT NULL,
-      factors_json TEXT NOT NULL,
-      explanation TEXT NOT NULL,
-      recommended_action TEXT NOT NULL,
-      analysis_engine TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export function isDatabaseConfigured(): boolean {
+  return getSupabaseDbUrl() !== null;
+}
 
-    CREATE TABLE IF NOT EXISTS devices (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      device_name TEXT NOT NULL,
-      device_type TEXT NOT NULL,
-      os TEXT NOT NULL,
-      browser TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      location TEXT NOT NULL,
-      trust_status TEXT NOT NULL DEFAULT 'TRUSTED' CHECK(trust_status IN ('TRUSTED','UNVERIFIED','QUARANTINED','REVOKED')),
-      risk_score INTEGER NOT NULL DEFAULT 10,
-      last_seen_at TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+let pool: pg.Pool | null = null;
+let poolConnectionString: string | null = null;
+let readyPromise: Promise<void> | null = null;
+let isSchemaAndSeedReady = false;
+let seedHook: (() => Promise<void>) | null = null;
 
-    CREATE TABLE IF NOT EXISTS location_events (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      city TEXT NOT NULL,
-      country TEXT NOT NULL,
-      lat REAL NOT NULL,
-      lng REAL NOT NULL,
-      ip_address TEXT NOT NULL,
-      velocity_kmh REAL NOT NULL DEFAULT 0,
-      impossible_travel INTEGER NOT NULL DEFAULT 0,
-      recorded_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export function setDatabaseSeedHook(fn: () => Promise<void>): void {
+  seedHook = fn;
+}
 
-    CREATE TABLE IF NOT EXISTS evidence_items (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      file_name TEXT NOT NULL,
-      mime_type TEXT NOT NULL,
-      file_size INTEGER NOT NULL,
-      sha256_hash TEXT NOT NULL,
-      magic_bytes_hex TEXT NOT NULL,
-      detected_format TEXT NOT NULL,
-      entropy_score REAL NOT NULL,
-      extracted_strings_json TEXT NOT NULL DEFAULT '[]',
-      static_findings_json TEXT NOT NULL DEFAULT '[]',
-      linked_tx_id TEXT,
-      linked_complaint_id TEXT,
-      integrity_status TEXT NOT NULL DEFAULT 'VERIFIED' CHECK(integrity_status IN ('VERIFIED','FLAGGED')),
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export function getPool(): pg.Pool {
+  const url = getSupabaseDbUrl();
+  if (!url) {
+    throw new DbConfigError();
+  }
+  if (pool && poolConnectionString === url) {
+    return pool;
+  }
+  if (pool && poolConnectionString !== url) {
+    void pool.end().catch(() => {});
+    pool = null;
+    readyPromise = null;
+    isSchemaAndSeedReady = false;
+  }
 
-    CREATE TABLE IF NOT EXISTS complaints (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      case_number TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      incident_type TEXT NOT NULL,
-      amount_lost REAL NOT NULL DEFAULT 0,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      suspect_info TEXT NOT NULL DEFAULT '',
-      narrative TEXT NOT NULL,
-      linked_tx_ids_json TEXT NOT NULL DEFAULT '[]',
-      linked_evidence_ids_json TEXT NOT NULL DEFAULT '[]',
-      status TEXT NOT NULL DEFAULT 'DRAFT' CHECK(status IN ('DRAFT','READY_FOR_FILING','UNDER_INVESTIGATION','CLOSED')),
-      assigned_investigator_id TEXT,
-      investigator_notes TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+  const isLocal = /@(localhost|127\.0\.0\.1)(:|\/)/i.test(url);
+  pool = new pg.Pool({
+    connectionString: url,
+    ssl: isLocal ? undefined : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000
+  });
+  poolConnectionString = url;
 
-    CREATE TABLE IF NOT EXISTS firewall_rules (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      rule_type TEXT NOT NULL CHECK(rule_type IN ('IP_BLOCK','PATTERN_BLOCK','RATE_LIMIT','PATH_PROTECT')),
-      pattern TEXT NOT NULL,
-      action TEXT NOT NULL CHECK(action IN ('BLOCK','CHALLENGE','LOG')),
-      enabled INTEGER NOT NULL DEFAULT 1,
-      hit_count INTEGER NOT NULL DEFAULT 0,
-      created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
+  pool.on('error', (err) => {
+    console.error('[FraudShield DB] Idle pool client error:', sanitizeDbErrorMessage(err));
+  });
 
-    CREATE TABLE IF NOT EXISTS security_events (
-      id TEXT PRIMARY KEY,
-      event_type TEXT NOT NULL,
-      severity TEXT NOT NULL CHECK(severity IN ('LOW','MEDIUM','HIGH','CRITICAL')),
-      source_ip TEXT NOT NULL,
-      path TEXT NOT NULL,
-      user_id TEXT,
-      rule_id TEXT,
-      details TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
+  return pool;
+}
 
-    CREATE TABLE IF NOT EXISTS incidents (
-      id TEXT PRIMARY KEY,
-      incident_code TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      severity TEXT NOT NULL CHECK(severity IN ('LOW','MEDIUM','HIGH','CRITICAL')),
-      status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','CONTAINED','ERADICATING','RESOLVED')),
-      source_ip TEXT NOT NULL DEFAULT '',
-      affected_user_id TEXT,
-      summary TEXT NOT NULL,
-      playbook_json TEXT NOT NULL DEFAULT '[]',
-      assigned_to TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
+export async function rawQuery<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params: unknown[] = [],
+  executor?: QueryExecutor
+): Promise<pg.QueryResult<T>> {
+  const runner = executor ?? getPool();
+  try {
+    return await runner.query<T>(text, params);
+  } catch (err) {
+    if (err instanceof DbConfigError) throw err;
+    if (isDbConnectivityError(err)) {
+      throw new DbConnectionError(`Database connection failed: ${sanitizeDbErrorMessage(err)}`);
+    }
+    throw err;
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS audit_logs (
-      id TEXT PRIMARY KEY,
-      actor_id TEXT,
-      actor_email TEXT NOT NULL,
-      actor_role TEXT NOT NULL,
-      action TEXT NOT NULL,
-      target_type TEXT NOT NULL,
-      target_id TEXT NOT NULL,
-      details TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
+export async function rawQueryOne<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params: unknown[] = [],
+  executor?: QueryExecutor
+): Promise<T | undefined> {
+  const result = await rawQuery<T>(text, params, executor);
+  return result.rows[0];
+}
 
-    CREATE TABLE IF NOT EXISTS notifications (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      message TEXT NOT NULL,
-      category TEXT NOT NULL,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+export async function rawWithTransaction<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  let client: pg.PoolClient;
+  try {
+    client = await getPool().connect();
+  } catch (err) {
+    if (err instanceof DbConfigError) throw err;
+    if (isDbConnectivityError(err)) {
+      throw new DbConnectionError(`Database connection failed: ${sanitizeDbErrorMessage(err)}`);
+    }
+    throw err;
+  }
 
-    CREATE TABLE IF NOT EXISTS assistant_messages (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('user','assistant')),
-      content TEXT NOT NULL,
-      model_used TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Ignore rollback error after primary failure
+    }
+    if (err instanceof DbConfigError) throw err;
+    if (isDbConnectivityError(err)) {
+      throw new DbConnectionError(`Database connection failed: ${sanitizeDbErrorMessage(err)}`);
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS contact_submissions (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      organization TEXT NOT NULL DEFAULT '',
-      subject TEXT NOT NULL,
-      message TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'NEW' CHECK(status IN ('NEW','REVIEWED','REPLIED')),
-      created_at TEXT NOT NULL
-    );
-  `);
+const MIGRATION_PATH = path.resolve(process.cwd(), 'supabase', 'migrations', '202612140001_fraudshield_schema.sql');
+
+export async function initDatabase(): Promise<void> {
+  if (!fs.existsSync(MIGRATION_PATH)) {
+    throw new Error(`PostgreSQL migration file missing at ${MIGRATION_PATH}`);
+  }
+  const migrationSql = fs.readFileSync(MIGRATION_PATH, 'utf8');
+  await rawWithTransaction(async (client) => {
+    await client.query(migrationSql);
+  });
+}
+
+export async function ensureDatabaseReady(): Promise<void> {
+  if (!isDatabaseConfigured()) {
+    throw new DbConfigError();
+  }
+  if (isSchemaAndSeedReady) return;
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      try {
+        await initDatabase();
+        if (seedHook) {
+          await seedHook();
+        }
+        isSchemaAndSeedReady = true;
+      } catch (err) {
+        readyPromise = null;
+        throw err;
+      }
+    })();
+  }
+  await readyPromise;
+}
+
+export async function query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params: unknown[] = []
+): Promise<pg.QueryResult<T>> {
+  await ensureDatabaseReady();
+  return rawQuery<T>(text, params);
+}
+
+export async function queryOne<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params: unknown[] = []
+): Promise<T | undefined> {
+  const result = await query<T>(text, params);
+  return result.rows[0];
+}
+
+export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  await ensureDatabaseReady();
+  return rawWithTransaction(fn);
+}
+
+export async function getDatabaseHealth(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  schema: string;
+  error?: string;
+}> {
+  if (!isDatabaseConfigured()) {
+    return {
+      configured: false,
+      connected: false,
+      schema: 'fraudshield',
+      error: 'SUPABASE_DB_URL is not configured in server secrets.'
+    };
+  }
+  try {
+    await rawQuery('SELECT 1 AS ok');
+    return {
+      configured: true,
+      connected: true,
+      schema: 'fraudshield'
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      connected: false,
+      schema: 'fraudshield',
+      error: sanitizeDbErrorMessage(err)
+    };
+  }
 }

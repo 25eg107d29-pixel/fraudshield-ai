@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db } from './db.ts';
+import { rawQueryOne, type QueryExecutor } from './db.ts';
 import { getSettingNumber } from './security.ts';
 
 export interface RiskFactor {
@@ -25,23 +25,26 @@ function classifyScore(score: number, medThreshold: number, highThreshold: numbe
   return 'LOW';
 }
 
-export function evaluateTransactionRules(input: {
-  userId?: string;
-  amount: number;
-  currency?: string;
-  merchant: string;
-  counterparty?: string;
-  txType: string;
-  channel: string;
-  ipAddress?: string;
-  deviceId?: string | null;
-  locationCountry?: string;
-  occurredAt?: string;
-}): RiskAssessment {
-  const highThreshold = getSettingNumber('highRiskThreshold', 70);
-  const medThreshold = getSettingNumber('mediumRiskThreshold', 40);
-  const largeAmount = getSettingNumber('largeAmountThreshold', 5000);
-  const velocityLimit = getSettingNumber('velocityAlertCount', 4);
+export async function evaluateTransactionRules(
+  input: {
+    userId?: string;
+    amount: number;
+    currency?: string;
+    merchant: string;
+    counterparty?: string;
+    txType: string;
+    channel: string;
+    ipAddress?: string;
+    deviceId?: string | null;
+    locationCountry?: string;
+    occurredAt?: string;
+  },
+  executor?: QueryExecutor
+): Promise<RiskAssessment> {
+  const highThreshold = await getSettingNumber('highRiskThreshold', 70, executor);
+  const medThreshold = await getSettingNumber('mediumRiskThreshold', 40, executor);
+  const largeAmount = await getSettingNumber('largeAmountThreshold', 5000, executor);
+  const velocityLimit = await getSettingNumber('velocityAlertCount', 4, executor);
 
   let score = 6;
   const factors: RiskFactor[] = [];
@@ -101,11 +104,13 @@ export function evaluateTransactionRules(input: {
     });
   }
 
-  // Check device trust status in SQLite if deviceId provided
+  // Check device trust status in PostgreSQL if deviceId provided
   if (input.deviceId) {
-    const device = db.prepare('SELECT trust_status, device_name FROM devices WHERE id = ?').get(input.deviceId) as
-      | { trust_status: string; device_name: string }
-      | undefined;
+    const device = await rawQueryOne<{ trust_status: string; device_name: string }>(
+      'SELECT trust_status, device_name FROM fraudshield.devices WHERE id = $1',
+      [input.deviceId],
+      executor
+    );
     if (device) {
       if (device.trust_status === 'QUARANTINED' || device.trust_status === 'REVOKED') {
         score += 35;
@@ -125,12 +130,14 @@ export function evaluateTransactionRules(input: {
     }
   }
 
-  // Check recent velocity in SQLite if userId provided
+  // Check recent velocity in PostgreSQL if userId provided
   if (input.userId) {
-    const recentRow = db.prepare(`
-      SELECT COUNT(*) as cnt FROM transactions
-      WHERE user_id = ? AND status != 'ARCHIVED' AND occurred_at >= datetime('now', '-24 hours')
-    `).get(input.userId) as { cnt: number };
+    const recentRow = await rawQueryOne<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM fraudshield.transactions
+       WHERE user_id = $1 AND status != 'ARCHIVED' AND occurred_at >= NOW() - INTERVAL '24 hours'`,
+      [input.userId],
+      executor
+    );
     if (recentRow && recentRow.cnt >= velocityLimit) {
       score += 16;
       factors.push({
@@ -156,9 +163,11 @@ export function evaluateTransactionRules(input: {
 
   // IP check against firewall blocklist
   if (input.ipAddress) {
-    const blockedIp = db.prepare("SELECT name FROM firewall_rules WHERE rule_type = 'IP_BLOCK' AND enabled = 1 AND pattern = ?").get(input.ipAddress) as
-      | { name: string }
-      | undefined;
+    const blockedIp = await rawQueryOne<{ name: string }>(
+      "SELECT name FROM fraudshield.firewall_rules WHERE rule_type = 'IP_BLOCK' AND enabled = 1 AND pattern = $1",
+      [input.ipAddress],
+      executor
+    );
     if (blockedIp) {
       score += 30;
       factors.push({
@@ -452,7 +461,6 @@ export function analyzeFileStatic(params: {
   else if (magicBytesHex.startsWith('4D5A')) detectedFormat = 'Windows PE Executable (MZ)';
   else if (magicBytesHex.startsWith('7F454C46')) detectedFormat = 'Linux ELF Executable';
   else {
-    // Check if mostly printable UTF-8/ASCII
     const sample = params.buffer.subarray(0, Math.min(params.buffer.length, 512));
     let printable = 0;
     for (const byte of sample) {
@@ -463,7 +471,6 @@ export function analyzeFileStatic(params: {
     }
   }
 
-  // Shannon entropy calculation
   const freq = new Array<number>(256).fill(0);
   for (const byte of params.buffer) {
     freq[byte] += 1;
@@ -478,7 +485,6 @@ export function analyzeFileStatic(params: {
   }
   const entropyScore = Number(entropy.toFixed(2));
 
-  // Extract printable ASCII strings (length >= 6), bounded for safety
   const asciiText = params.buffer.subarray(0, 128_000).toString('latin1');
   const iocRegex = /(https?:\/\/[^\s"'<>]{4,80}|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|\b\d{1,3}(?:\.\d{1,3}){3}\b|<script|powershell|cmd\.exe|CreateObject)/gi;
   const matches = asciiText.match(iocRegex) || [];
