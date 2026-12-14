@@ -1,0 +1,6 @@
+{
+  "name": "FraudShield AI",
+  "description": "Financial fraud detection, prevention, threat scanning, investigation, and cybercrime reporting platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
